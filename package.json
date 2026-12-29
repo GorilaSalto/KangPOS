@@ -1,10 +1,14 @@
 {
   "name": "kangpos",
   "displayName": "Kangpos",
-  "description": "Kangpos - Lightweight Rest API Client for VS Code. Rest API & GraphQL, Collections, Environments, Scriptless Testing, Code Generation, Import/Export, Run Collection & CLI.",
-  "version": "1.0.5",
+  "description": "Kangpos - Lightweight Rest API Client for VS Code. Rest API & GraphQL, Collections, Environments, Cookies, Pre/Post Scripts, Scriptless Testing, Code Generation, Import/Export (Postman/Thunder/OpenAPI/cURL), Collection Runner & CLI.",
+  "version": "1.1.0",
   "publisher": "kangpos",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GorilaSalto/KangPOS.git"
+  },
   "categories": [
     "Other",
     "Testing"
@@ -14,6 +18,7 @@
     "api",
     "client",
     "postman",
+    "thunder",
     "graphql",
     "http",
     "testing",
@@ -90,6 +95,16 @@
         "category": "Kangpos"
       },
       {
+        "command": "kangpos.manage-cookies",
+        "title": "Manage Cookies",
+        "category": "Kangpos"
+      },
+      {
+        "command": "kangpos.collection-settings",
+        "title": "Collection Settings",
+        "category": "Kangpos"
+      },
+      {
         "command": "kangpos.select-env",
         "title": "Set Active Environment",
         "category": "Kangpos"
@@ -106,7 +121,12 @@
       },
       {
         "command": "kangpos.export-collection",
-        "title": "Export Collection",
+        "title": "Export Collection (Kangpos JSON)",
+        "category": "Kangpos"
+      },
+      {
+        "command": "kangpos.export-postman",
+        "title": "Export Collection (Postman v2.1)",
         "category": "Kangpos"
       },
       {
@@ -158,6 +178,21 @@
         "command": "kangpos.open-request",
         "title": "Open Request",
         "category": "Kangpos"
+      },
+      {
+        "command": "kangpos.open-activity",
+        "title": "Open Activity Entry",
+        "category": "Kangpos"
+      },
+      {
+        "command": "kangpos.delete-activity",
+        "title": "Delete Activity Entry",
+        "category": "Kangpos"
+      },
+      {
+        "command": "kangpos.save-activity-to-collection",
+        "title": "Save Activity to Collection",
+        "category": "Kangpos"
       }
     ],
     "menus": {
@@ -189,6 +224,14 @@
         {
           "command": "kangpos.open-activity",
           "when": "false"
+        },
+        {
+          "command": "kangpos.delete-activity",
+          "when": "false"
+        },
+        {
+          "command": "kangpos.save-activity-to-collection",
+          "when": "false"
         }
       ]
     },
@@ -217,6 +260,25 @@
             "light"
           ],
           "description": "Kangpos UI theme color for request view"
+        },
+        "kangpos.layout": {
+          "type": "string",
+          "default": "horizontal",
+          "enum": [
+            "horizontal",
+            "vertical"
+          ],
+          "description": "Default split layout for Request and Response panes"
+        },
+        "kangpos.autoSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically save edits to saved collection requests"
+        },
+        "kangpos.manageCookies": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically store Set-Cookie headers and send matching cookies on requests"
         },
         "kangpos.requestTimeout": {
           "type": "number",

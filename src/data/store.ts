@@ -1,10 +1,10 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ActivityEntry, CollectionItem, KangposCollection, KangposEnv, KangposFolder, KangposRequest, KV } from '../types';
-import { deepClone, newRequest, uid } from '../utils/utils';
+import { ActivityEntry, AuthConfig, CollectionItem, CookieEntry, KangposCollection, KangposEnv, KangposFolder, KangposRequest, KV } from '../types';
+import { cookieMatchesUrl, deepClone, normalizeRequest, parseSetCookieHeader, uid } from '../utils/utils';
 
-interface FindResult {
+export interface FindResult {
   collection: KangposCollection;
   parentItems: CollectionItem[];
   index: number;
@@ -21,6 +21,7 @@ export class Store {
   collections: KangposCollection[] = [];
   environments: KangposEnv[] = [];
   activity: ActivityEntry[] = [];
+  cookies: CookieEntry[] = [];
   activeEnvId = 'g';
 
   constructor(ctx: vscode.ExtensionContext) {
@@ -33,11 +34,21 @@ export class Store {
     } catch {
       // directory may already exist
     }
-    this.collections = this.readJson<{ collections: KangposCollection[] }>(this.collectionsPath(), { collections: [] }).collections || [];
+    const rawCols = this.readJson<{ collections: KangposCollection[] }>(this.collectionsPath(), { collections: [] }).collections || [];
+    this.collections = rawCols.map(c => this.normalizeCollection(c));
+
     const envData = this.readJson<{ environments: KangposEnv[]; activeEnvId: string }>(this.environmentsPath(), { environments: [], activeEnvId: 'g' });
     this.environments = envData.environments || [];
     this.activeEnvId = envData.activeEnvId || 'g';
-    this.activity = this.readJson<{ activity: ActivityEntry[] }>(this.activityPath(), { activity: [] }).activity || [];
+
+    const rawActivity = this.readJson<{ activity: ActivityEntry[] }>(this.activityPath(), { activity: [] }).activity || [];
+    this.activity = rawActivity.map(a => ({
+      ...a,
+      request: normalizeRequest(a.request, a.request?._id)
+    }));
+
+    this.cookies = this.readJson<{ cookies: CookieEntry[] }>(this.cookiesPath(), { cookies: [] }).cookies || [];
+
     if (!this.environments.find(e => e._id === 'g')) {
       this.environments.unshift({ _id: 'g', name: 'Global', type: 'g', variables: [] });
       this.saveEnvironments();
@@ -46,6 +57,29 @@ export class Store {
       this.activeEnvId = 'g';
       this.saveEnvironments();
     }
+  }
+
+  private normalizeCollection(col: KangposCollection): KangposCollection {
+    const walk = (items: CollectionItem[]): CollectionItem[] =>
+      (items || []).map(item => {
+        if (isFolder(item)) {
+          return { _id: item._id || uid(), type: 'folder' as const, name: item.name || 'Folder', items: walk(item.items || []) };
+        }
+        return normalizeRequest(item as KangposRequest, item._id);
+      });
+    return {
+      _id: col._id || uid(),
+      name: col.name || 'Collection',
+      items: walk(col.items || []),
+      createdAt: col.createdAt || Date.now(),
+      envVars: Array.isArray(col.envVars) ? col.envVars.map(v => ({ name: v.name || '', value: v.value || '', disabled: !!v.disabled, secret: !!v.secret })) : [],
+      baseUrl: col.baseUrl || '',
+      auth: col.auth,
+      headers: Array.isArray(col.headers) ? col.headers.map(h => ({ name: h.name || '', value: h.value || '', disabled: !!h.disabled })) : [],
+      preRequestScript: col.preRequestScript || '',
+      postResponseScript: col.postResponseScript || '',
+      description: col.description || ''
+    };
   }
 
   private readJson<T>(p: string, fallback: T): T {
@@ -85,6 +119,10 @@ export class Store {
     return path.join(this.dataDir(), 'activity.json');
   }
 
+  cookiesPath(): string {
+    return path.join(this.dataDir(), 'cookies.json');
+  }
+
   private saveCollections(): void {
     this.writeJson(this.collectionsPath(), { collections: this.collections });
   }
@@ -97,6 +135,10 @@ export class Store {
     this.writeJson(this.activityPath(), { activity: this.activity });
   }
 
+  private saveCookies(): void {
+    this.writeJson(this.cookiesPath(), { cookies: this.cookies });
+  }
+
   private emit(): void {
     this.emitter.fire();
   }
@@ -106,11 +148,49 @@ export class Store {
   }
 
   newCollection(name: string): KangposCollection {
-    const col: KangposCollection = { _id: uid(), name, items: [], createdAt: Date.now(), envVars: [] };
+    const col: KangposCollection = {
+      _id: uid(),
+      name,
+      items: [],
+      createdAt: Date.now(),
+      envVars: [],
+      baseUrl: '',
+      headers: [],
+      preRequestScript: '',
+      postResponseScript: '',
+      description: ''
+    };
     this.collections.push(col);
     this.saveCollections();
     this.emit();
     return col;
+  }
+
+  updateCollectionSettings(
+    id: string,
+    patch: {
+      name?: string;
+      baseUrl?: string;
+      description?: string;
+      auth?: AuthConfig;
+      headers?: KV[];
+      envVars?: KV[];
+      preRequestScript?: string;
+      postResponseScript?: string;
+    }
+  ): void {
+    const col = this.getCollection(id);
+    if (!col) return;
+    if (patch.name !== undefined && patch.name.trim()) col.name = patch.name.trim();
+    if (patch.baseUrl !== undefined) col.baseUrl = patch.baseUrl;
+    if (patch.description !== undefined) col.description = patch.description;
+    if (patch.auth !== undefined) col.auth = deepClone(patch.auth);
+    if (patch.headers !== undefined) col.headers = patch.headers.map(h => ({ name: h.name || '', value: h.value || '', disabled: !!h.disabled }));
+    if (patch.envVars !== undefined) col.envVars = patch.envVars.map(v => ({ name: v.name || '', value: v.value || '', disabled: !!v.disabled, secret: !!v.secret }));
+    if (patch.preRequestScript !== undefined) col.preRequestScript = patch.preRequestScript;
+    if (patch.postResponseScript !== undefined) col.postResponseScript = patch.postResponseScript;
+    this.saveCollections();
+    this.emit();
   }
 
   deleteCollection(id: string): void {
@@ -127,7 +207,7 @@ export class Store {
   }
 
   locateInCollection(col: KangposCollection, id: string): FindResult | null {
-    return this.locate(col.items, col, id, null);
+    return this.locate(col.items, col, id);
   }
 
   persistCollections(): void {
@@ -135,14 +215,15 @@ export class Store {
     this.emit();
   }
 
-  private locate(items: CollectionItem[], collection: KangposCollection, id: string, parentItems: CollectionItem[] | null): FindResult | null {
+  // FIXED: always return the actual array `items` containing `items[i]`, even inside nested folders!
+  private locate(items: CollectionItem[], collection: KangposCollection, id: string): FindResult | null {
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       if (item._id === id) {
-        return { collection, parentItems: parentItems || items, index: i };
+        return { collection, parentItems: items, index: i };
       }
       if (isFolder(item)) {
-        const found = this.locate(item.items, collection, id, items);
+        const found = this.locate(item.items, collection, id);
         if (found) return found;
       }
     }
@@ -151,7 +232,7 @@ export class Store {
 
   locateRequest(id: string): FindResult | null {
     for (const col of this.collections) {
-      const found = this.locate(col.items, col, id, null);
+      const found = this.locate(col.items, col, id);
       if (found) return found;
     }
     return null;
@@ -161,7 +242,7 @@ export class Store {
     const found = this.locateRequest(id);
     if (!found || isFolder(found.parentItems[found.index])) return null;
     return {
-      request: found.parentItems[found.index] as KangposRequest,
+      request: normalizeRequest(deepClone(found.parentItems[found.index] as KangposRequest), id),
       collectionId: found.collection._id,
       collectionName: found.collection.name
     };
@@ -172,23 +253,25 @@ export class Store {
     if (!col) return;
     let items = col.items;
     if (folderId) {
-      const located = this.locate(col.items, col, folderId, null);
+      const located = this.locate(col.items, col, folderId);
       if (located && isFolder(located.parentItems[located.index])) {
         items = (located.parentItems[located.index] as KangposFolder).items;
       }
     }
-    items.push(request);
+    items.push(normalizeRequest(deepClone(request), request._id));
     this.saveCollections();
     this.emit();
   }
 
-  updateRequest(request: KangposRequest): void {
+  updateRequest(request: KangposRequest): boolean {
     const found = this.locateRequest(request._id);
     if (found && !isFolder(found.parentItems[found.index])) {
-      found.parentItems[found.index] = deepClone(request);
+      found.parentItems[found.index] = normalizeRequest(deepClone(request), request._id);
       this.saveCollections();
       this.emit();
+      return true;
     }
+    return false;
   }
 
   renameItem(collectionId: string, itemId: string, name: string): void {
@@ -197,7 +280,7 @@ export class Store {
     if (col._id === itemId) {
       col.name = name;
     } else {
-      const located = this.locate(col.items, col, itemId, null);
+      const located = this.locate(col.items, col, itemId);
       if (located) located.parentItems[located.index].name = name;
     }
     this.saveCollections();
@@ -211,7 +294,7 @@ export class Store {
       this.deleteCollection(itemId);
       return;
     }
-    const located = this.locate(col.items, col, itemId, null);
+    const located = this.locate(col.items, col, itemId);
     if (located) {
       located.parentItems.splice(located.index, 1);
       this.saveCollections();
@@ -224,18 +307,18 @@ export class Store {
     if (!col) return;
     if (col._id === itemId) {
       const clone: KangposCollection = {
+        ...deepClone(col),
         _id: uid(),
         name: col.name + ' copy',
         items: this.regenerateIds(col.items),
-        createdAt: Date.now(),
-        envVars: deepClone(col.envVars)
+        createdAt: Date.now()
       };
       this.collections.push(clone);
       this.saveCollections();
       this.emit();
       return;
     }
-    const located = this.locate(col.items, col, itemId, null);
+    const located = this.locate(col.items, col, itemId);
     if (!located) return;
     const item = located.parentItems[located.index];
     const clone = isFolder(item)
@@ -255,12 +338,13 @@ export class Store {
     });
   }
 
-  moveItem(draggedIds: string[], target: { collectionId: string; parentId?: string | null; afterId?: string | null }): void {
+  moveItem(draggedIds: string[], target: { collectionId: string; parentId?: string | null; afterId?: string | null; beforeId?: string | null }): void {
     for (const id of draggedIds) {
       if (target.parentId && (id === target.parentId || this.isDescendant(id, target.parentId))) continue;
+      if (target.afterId === id || target.beforeId === id) continue;
       let item: CollectionItem | null = null;
       for (const col of this.collections) {
-        const located = this.locate(col.items, col, id, null);
+        const located = this.locate(col.items, col, id);
         if (located) {
           item = located.parentItems[located.index];
           located.parentItems.splice(located.index, 1);
@@ -272,13 +356,16 @@ export class Store {
       if (!col) continue;
       let parentItems: CollectionItem[] = col.items;
       if (target.parentId) {
-        const located = this.locate(col.items, col, target.parentId, null);
+        const located = this.locate(col.items, col, target.parentId);
         if (located && isFolder(located.parentItems[located.index])) {
           parentItems = (located.parentItems[located.index] as KangposFolder).items;
         }
       }
       let insertIndex = parentItems.length;
-      if (target.afterId) {
+      if (target.beforeId) {
+        const idx = parentItems.findIndex(i => i._id === target.beforeId);
+        if (idx > -1) insertIndex = idx;
+      } else if (target.afterId) {
         const idx = parentItems.findIndex(i => i._id === target.afterId);
         if (idx > -1) insertIndex = idx + 1;
       }
@@ -313,7 +400,7 @@ export class Store {
     const walk = (items: CollectionItem[], folderName: string): void => {
       for (const item of items) {
         if (isFolder(item)) walk(item.items, folderName ? folderName + ' / ' + item.name : item.name);
-        else result.push({ request: item, folderName });
+        else result.push({ request: normalizeRequest(item, item._id), folderName });
       }
     };
     walk(col.items, '');
@@ -347,8 +434,13 @@ export class Store {
     this.emit();
   }
 
-  addEnv(name: string): KangposEnv {
-    const env: KangposEnv = { _id: uid(), name, type: 'e', variables: [] };
+  addEnv(name: string, variables: KV[] = []): KangposEnv {
+    const env: KangposEnv = {
+      _id: uid(),
+      name,
+      type: 'e',
+      variables: variables.map(v => ({ name: v.name || '', value: v.value || '', disabled: !!v.disabled, secret: !!v.secret }))
+    };
     this.environments.push(env);
     this.saveEnvironments();
     this.emit();
@@ -373,18 +465,35 @@ export class Store {
   updateEnvVars(id: string, variables: KV[]): void {
     const env = this.environments.find(e => e._id === id);
     if (env) {
-      env.variables = variables.map(v => ({ name: v.name, value: v.value }));
+      env.variables = variables.map(v => ({
+        name: String(v.name || ''),
+        value: String(v.value || ''),
+        disabled: !!v.disabled,
+        secret: !!v.secret
+      }));
       this.saveEnvironments();
       this.emit();
     }
   }
 
   setVarInto(envId: string, name: string, value: string): void {
-    const env = this.environments.find(e => e._id === envId);
+    const env = this.environments.find(e => e._id === envId) || this.getGlobalEnv();
     if (!env) return;
     const existing = env.variables.find(v => v.name === name);
-    if (existing) existing.value = value;
-    else env.variables.push({ name, value });
+    if (existing) {
+      existing.value = value;
+      existing.disabled = false;
+    } else {
+      env.variables.push({ name, value, disabled: false });
+    }
+    this.saveEnvironments();
+    this.emit();
+  }
+
+  unsetVarFrom(envId: string, name: string): void {
+    const env = this.environments.find(e => e._id === envId);
+    if (!env) return;
+    env.variables = env.variables.filter(v => v.name !== name);
     this.saveEnvironments();
     this.emit();
   }
@@ -392,31 +501,126 @@ export class Store {
   variablesFor(collectionId?: string): Record<string, string> {
     const vars: Record<string, string> = {};
     for (const v of this.getGlobalEnv().variables) {
-      if (v.name) vars[v.name] = v.value;
-    }
-    const active = this.environments.find(e => e._id === this.activeEnvId);
-    if (active) {
-      for (const v of active.variables) {
-        if (v.name) vars[v.name] = v.value;
-      }
+      if (v.name && !v.disabled) vars[v.name] = v.value;
     }
     if (collectionId) {
       const col = this.getCollection(collectionId);
       if (col) {
         for (const v of col.envVars || []) {
-          if (v.name) vars[v.name] = v.value;
+          if (v.name && !v.disabled) vars[v.name] = v.value;
         }
       }
     }
+    const active = this.environments.find(e => e._id === this.activeEnvId);
+    if (active && active._id !== 'g') {
+      for (const v of active.variables) {
+        if (v.name && !v.disabled) vars[v.name] = v.value;
+      }
+    }
     return vars;
+  }
+
+  // Cookie Jar management
+  getCookiesForUrl(urlStr: string): CookieEntry[] {
+    try {
+      const u = new URL(urlStr);
+      return this.cookies.filter(c => cookieMatchesUrl(c, u));
+    } catch {
+      return [];
+    }
+  }
+
+  saveCookiesFromHeaders(urlStr: string, setCookieHeaders: string[]): CookieEntry[] {
+    const parsedList: CookieEntry[] = [];
+    let defaultDomain = '';
+    try {
+      defaultDomain = new URL(urlStr).hostname;
+    } catch {
+      return parsedList;
+    }
+    let changed = false;
+    for (const raw of setCookieHeaders) {
+      const parsed = parseSetCookieHeader(raw, defaultDomain);
+      if (!parsed) continue;
+      parsedList.push(parsed);
+      const expired = parsed.expires ? Date.parse(parsed.expires) < Date.now() : false;
+      const idx = this.cookies.findIndex(
+        c => c.domain.toLowerCase() === parsed.domain.toLowerCase() && c.path === parsed.path && c.name === parsed.name
+      );
+      if (expired) {
+        if (idx > -1) {
+          this.cookies.splice(idx, 1);
+          changed = true;
+        }
+      } else if (idx > -1) {
+        this.cookies[idx] = { ...parsed, id: this.cookies[idx].id };
+        changed = true;
+      } else {
+        this.cookies.push(parsed);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.saveCookies();
+      this.emit();
+    }
+    return parsedList;
+  }
+
+  upsertCookie(cookie: Omit<CookieEntry, 'id'> & { id?: string }): void {
+    const entry: CookieEntry = {
+      id: cookie.id || uid(),
+      domain: (cookie.domain || '').replace(/^\./, '').toLowerCase().trim(),
+      path: cookie.path || '/',
+      name: (cookie.name || '').trim(),
+      value: cookie.value || '',
+      expires: cookie.expires,
+      httpOnly: !!cookie.httpOnly,
+      secure: !!cookie.secure,
+      sameSite: cookie.sameSite
+    };
+    if (!entry.domain || !entry.name) return;
+    const idx = this.cookies.findIndex(
+      c => c.id === entry.id || (c.domain === entry.domain && c.path === entry.path && c.name === entry.name)
+    );
+    if (idx > -1) this.cookies[idx] = entry;
+    else this.cookies.push(entry);
+    this.saveCookies();
+    this.emit();
+  }
+
+  deleteCookie(id: string): void {
+    this.cookies = this.cookies.filter(c => c.id !== id);
+    this.saveCookies();
+    this.emit();
+  }
+
+  clearCookies(domain?: string): void {
+    if (domain) {
+      const d = domain.toLowerCase();
+      this.cookies = this.cookies.filter(c => c.domain.toLowerCase() !== d);
+    } else {
+      this.cookies = [];
+    }
+    this.saveCookies();
+    this.emit();
   }
 
   addActivity(entry: ActivityEntry): void {
     const max = vscode.workspace.getConfiguration('kangpos').get<number>('maxActivity', 100);
     const save = vscode.workspace.getConfiguration('kangpos').get<boolean>('saveActivity', true);
     if (!save) return;
-    this.activity.unshift(entry);
+    this.activity.unshift({
+      ...entry,
+      request: normalizeRequest(deepClone(entry.request), entry.request?._id)
+    });
     if (this.activity.length > max) this.activity = this.activity.slice(0, max);
+    this.saveActivity();
+    this.emit();
+  }
+
+  deleteActivity(id: string): void {
+    this.activity = this.activity.filter(a => a._id !== id);
     this.saveActivity();
     this.emit();
   }

@@ -1,9 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { HttpClientConfig, KangposCollection, KangposEnv, KangposRequest, RunResult } from '../types';
+import { HttpClientConfig, KangposCollection, KangposEnv, KangposRequest, KV, RunResult } from '../types';
 import { evaluateAsserts } from '../utils/asserts';
 import { sendRequest } from '../utils/http';
-import { interpolateVars, prettyJson } from '../utils/utils';
+import { deepClone, interpolateVars, normalizeRequest, prettyJson } from '../utils/utils';
 
 interface CliArgs {
   collectionPath: string;
@@ -63,19 +63,24 @@ Options:
 `);
 }
 
-function loadVariables(envPath: string, envName: string): Record<string, string> {
+function loadVariables(envPath: string, envName: string, collection?: KangposCollection): Record<string, string> {
   const vars: Record<string, string> = {};
+  if (collection && Array.isArray(collection.envVars)) {
+    for (const v of collection.envVars) {
+      if (v.name && !v.disabled) vars[v.name] = v.value;
+    }
+  }
   if (!envPath) return vars;
   const raw = JSON.parse(fs.readFileSync(path.resolve(envPath), 'utf8'));
   if (Array.isArray(raw)) {
-    for (const v of raw as { name: string; value: string }[]) {
-      if (v.name) vars[v.name] = v.value;
+    for (const v of raw as KV[]) {
+      if (v.name && !v.disabled) vars[v.name] = v.value;
     }
     return vars;
   }
   if (raw.variables && Array.isArray(raw.variables)) {
-    for (const v of raw.variables) {
-      if (v.name) vars[v.name] = v.value;
+    for (const v of raw.variables as KV[]) {
+      if (v.name && !v.disabled) vars[v.name] = v.value;
     }
     return vars;
   }
@@ -83,14 +88,14 @@ function loadVariables(envPath: string, envName: string): Record<string, string>
     const envs = raw.environments as KangposEnv[];
     const global = envs.find(e => e.type === 'g');
     if (global) {
-      for (const v of global.variables) if (v.name) vars[v.name] = v.value;
+      for (const v of global.variables) if (v.name && !v.disabled) vars[v.name] = v.value;
     }
     let selected: KangposEnv | undefined;
     if (envName) selected = envs.find(e => e.name === envName);
     if (!selected && raw.activeEnvId) selected = envs.find(e => e._id === raw.activeEnvId);
     if (!selected) selected = envs.find(e => e.type !== 'g');
     if (selected) {
-      for (const v of selected.variables) if (v.name) vars[v.name] = v.value;
+      for (const v of selected.variables) if (v.name && !v.disabled) vars[v.name] = v.value;
     }
     return vars;
   }
@@ -107,7 +112,7 @@ function flatten(collection: KangposCollection): KangposRequest[] {
       if ((item as { type?: string }).type === 'folder') {
         walk((item as { items: KangposCollection['items'] }).items);
       } else {
-        out.push(item as unknown as KangposRequest);
+        out.push(normalizeRequest(item as KangposRequest, item._id));
       }
     }
   };
@@ -121,39 +126,76 @@ function statusColor(status: number): string {
   return '\x1b[31m' + status + '\x1b[0m';
 }
 
-async function runSequential(requests: KangposRequest[], vars: Record<string, string>, config: HttpClientConfig, delay: number, results: RunResult[]): Promise<void> {
+async function runSequential(
+  requests: KangposRequest[],
+  collection: KangposCollection,
+  vars: Record<string, string>,
+  config: HttpClientConfig,
+  delay: number,
+  results: RunResult[]
+): Promise<void> {
   for (const request of requests) {
-    results.push(await runOne(request, vars, config));
+    results.push(await runOne(request, collection, vars, config));
     if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
   }
 }
 
-async function runParallel(requests: KangposRequest[], vars: Record<string, string>, config: HttpClientConfig, count: number, results: RunResult[]): Promise<void> {
+async function runParallel(
+  requests: KangposRequest[],
+  collection: KangposCollection,
+  vars: Record<string, string>,
+  config: HttpClientConfig,
+  count: number,
+  results: RunResult[]
+): Promise<void> {
   let index = 0;
   const worker = async (): Promise<void> => {
     while (true) {
       const current = index++;
       if (current >= requests.length) break;
-      results[current] = await runOne(requests[current], vars, config);
+      results[current] = await runOne(requests[current], collection, vars, config);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(Math.max(2, count), 10), }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(Math.max(2, count), 10) }, () => worker()));
 }
 
-async function runOne(request: KangposRequest, vars: Record<string, string>, config: HttpClientConfig): Promise<RunResult> {
-  const resolved = cloneRequest(request);
+async function runOne(
+  request: KangposRequest,
+  collection: KangposCollection,
+  vars: Record<string, string>,
+  config: HttpClientConfig
+): Promise<RunResult> {
+  const resolved = normalizeRequest(deepClone(request), request._id);
+  if (collection.baseUrl && resolved.url && !/^https?:\/\//i.test(resolved.url) && !resolved.url.startsWith('{{')) {
+    resolved.url = collection.baseUrl.replace(/\/+$/, '') + (resolved.url.startsWith('/') ? resolved.url : '/' + resolved.url);
+  }
+  if (collection.headers && collection.headers.length > 0) {
+    const existing = new Set(resolved.headers.filter(h => !h.disabled && h.name).map(h => h.name.toLowerCase()));
+    const inherited = collection.headers.filter(h => !h.disabled && h.name && !existing.has(h.name.toLowerCase()));
+    resolved.headers = [...inherited, ...resolved.headers];
+  }
+  if (resolved.auth.type === 'inherit' && collection.auth && collection.auth.type !== 'inherit') {
+    resolved.auth = deepClone(collection.auth);
+  }
+
   resolved.url = interpolateVars(resolved.url || '', vars);
   resolved.headers = (resolved.headers || []).map(h => ({ ...h, name: interpolateVars(h.name, vars), value: interpolateVars(h.value, vars) }));
+  resolved.pathParams = (resolved.pathParams || []).map(p => ({ ...p, name: interpolateVars(p.name, vars), value: interpolateVars(p.value, vars) }));
   if (resolved.auth) {
     resolved.auth.basic.username = interpolateVars(resolved.auth.basic.username, vars);
     resolved.auth.basic.password = interpolateVars(resolved.auth.basic.password, vars);
     resolved.auth.bearer.token = interpolateVars(resolved.auth.bearer.token, vars);
     resolved.auth.apikey.key = interpolateVars(resolved.auth.apikey.key, vars);
     resolved.auth.apikey.value = interpolateVars(resolved.auth.apikey.value, vars);
+    resolved.auth.oauth2.tokenUrl = interpolateVars(resolved.auth.oauth2.tokenUrl, vars);
+    resolved.auth.oauth2.clientId = interpolateVars(resolved.auth.oauth2.clientId, vars);
+    resolved.auth.oauth2.clientSecret = interpolateVars(resolved.auth.oauth2.clientSecret, vars);
+    resolved.auth.oauth2.accessToken = interpolateVars(resolved.auth.oauth2.accessToken, vars);
   }
   if (resolved.body) {
     resolved.body.raw = interpolateVars(resolved.body.raw, vars);
     resolved.body.form = (resolved.body.form || []).map(f => ({ ...f, name: interpolateVars(f.name, vars), value: interpolateVars(f.value, vars) }));
+    resolved.body.formdata = (resolved.body.formdata || []).map(f => ({ ...f, name: interpolateVars(f.name, vars), value: interpolateVars(f.value, vars) }));
     resolved.body.graphql.query = interpolateVars(resolved.body.graphql.query, vars);
     resolved.body.graphql.variables = interpolateVars(resolved.body.graphql.variables, vars);
   }
@@ -169,20 +211,21 @@ async function runOne(request: KangposRequest, vars: Record<string, string>, con
   if (response) {
     const outcome = evaluateAsserts(tests, response, vars);
     asserts = outcome.outcomes;
+    for (const s of outcome.sets) {
+      vars[s.name] = s.value;
+    }
   }
   return {
     name: request.name,
     method: request.method,
+    url: resolved.url,
     status: response ? response.status : 0,
     ok: !error && asserts.every(a => a.pass),
     timeMs: response ? response.timeMs : 0,
+    size: response ? response.size : 0,
     error,
     asserts
   };
-}
-
-function cloneRequest(req: KangposRequest): KangposRequest {
-  return JSON.parse(JSON.stringify(req)) as KangposRequest;
 }
 
 async function main(): Promise<void> {
@@ -208,7 +251,7 @@ async function main(): Promise<void> {
     console.log('Collection "' + collection.name + '" has no requests');
     process.exit(0);
   }
-  const vars = loadVariables(args.envPath, args.envName);
+  const vars = loadVariables(args.envPath, args.envName, collection);
   const config: HttpClientConfig = {
     timeout: 30000,
     followRedirects: true,
@@ -220,9 +263,9 @@ async function main(): Promise<void> {
   const results: RunResult[] = [];
   const started = Date.now();
   if (args.parallel > 0) {
-    await runParallel(requests, vars, config, args.parallel, results);
+    await runParallel(requests, collection, vars, config, args.parallel, results);
   } else {
-    await runSequential(requests, vars, config, args.delay, results);
+    await runSequential(requests, collection, vars, config, args.delay, results);
   }
   const duration = Date.now() - started;
   for (const r of results) {

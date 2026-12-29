@@ -31,13 +31,29 @@ function tryParseJson(text: string): { ok: boolean; value: unknown } {
 function compareValues(actual: unknown, expected: string): boolean {
   if (typeof actual === 'number') return actual === Number(expected);
   if (typeof actual === 'boolean') return String(actual) === expected.toLowerCase();
+  if (actual === null) return expected.toLowerCase() === 'null';
   return String(actual) === expected;
 }
 
-function numericCompare(actual: unknown, expected: number): number | null {
+function numericCompare(actual: unknown): number | null {
   const n = Number(actual);
   if (isNaN(n)) return null;
   return n;
+}
+
+function valueType(val: unknown): string {
+  if (val === null) return 'null';
+  if (Array.isArray(val)) return 'array';
+  return typeof val;
+}
+
+function testRegex(text: string, pattern: string): { ok: boolean; error?: string } {
+  try {
+    const re = new RegExp(pattern);
+    return { ok: re.test(text) };
+  } catch (e) {
+    return { ok: false, error: 'Invalid regex: ' + (e instanceof Error ? e.message : String(e)) };
+  }
 }
 
 export function evaluateAsserts(
@@ -120,6 +136,17 @@ export function evaluateAsserts(
             pass = actual !== undefined && actual.startsWith(valueVal);
             message = pass ? 'Header ' + pathVal + ' starts with ' + valueVal : 'Header ' + pathVal + ' does not start with ' + valueVal;
             break;
+          case 'matches_regex': {
+            if (actual === undefined) {
+              pass = false;
+              message = 'Header ' + pathVal + ' not found';
+            } else {
+              const r = testRegex(actual, valueVal);
+              pass = r.ok;
+              message = r.error || (pass ? 'Header matches /' + valueVal + '/' : 'Header does not match /' + valueVal + '/');
+            }
+            break;
+          }
           default:
             pass = false;
             message = 'Unknown action ' + rule.action;
@@ -135,7 +162,7 @@ export function evaluateAsserts(
         const found = getJsonPath(parsed.value, pathVal);
         let pass = false;
         let message = '';
-        const actualStr = found.found ? String(found.value) : '';
+        const actualStr = found.found ? (typeof found.value === 'object' && found.value !== null ? JSON.stringify(found.value) : String(found.value)) : '';
         switch (rule.action) {
           case 'exists':
             pass = found.found;
@@ -147,52 +174,77 @@ export function evaluateAsserts(
             break;
           case 'equals':
             pass = found.found && compareValues(found.value, valueVal);
-            message = pass ? 'Value equals ' + valueVal : 'Value ' + actualStr + ' not equal to ' + valueVal;
+            message = pass ? pathVal + ' equals ' + valueVal : pathVal + ' (' + actualStr + ') != ' + valueVal;
             break;
           case 'not_equals':
             pass = found.found && !compareValues(found.value, valueVal);
-            message = pass ? 'Value not equal to ' + valueVal : 'Value equals ' + valueVal;
+            message = pass ? pathVal + ' != ' + valueVal : pathVal + ' equals ' + valueVal;
             break;
           case 'contains':
             pass = found.found && actualStr.includes(valueVal);
-            message = pass ? 'Value contains ' + valueVal : 'Value does not contain ' + valueVal;
+            message = pass ? pathVal + ' contains ' + valueVal : pathVal + ' does not contain ' + valueVal;
             break;
           case 'not_contains':
             pass = found.found && !actualStr.includes(valueVal);
-            message = pass ? 'Value does not contain ' + valueVal : 'Value contains ' + valueVal;
+            message = pass ? pathVal + ' does not contain ' + valueVal : pathVal + ' contains ' + valueVal;
             break;
           case 'starts_with':
             pass = found.found && actualStr.startsWith(valueVal);
-            message = pass ? 'Value starts with ' + valueVal : 'Value does not start with ' + valueVal;
+            message = pass ? pathVal + ' starts with ' + valueVal : pathVal + ' does not start with ' + valueVal;
             break;
+          case 'matches_regex': {
+            if (!found.found) {
+              pass = false;
+              message = 'Path ' + pathVal + ' not found';
+            } else {
+              const r = testRegex(actualStr, valueVal);
+              pass = r.ok;
+              message = r.error || (pass ? pathVal + ' matches /' + valueVal + '/' : pathVal + ' does not match /' + valueVal + '/');
+            }
+            break;
+          }
+          case 'is_type': {
+            const actualType = found.found ? valueType(found.value) : 'undefined';
+            pass = found.found && actualType === valueVal.toLowerCase();
+            message = pass ? pathVal + ' is ' + actualType : pathVal + ' is ' + actualType + ', expected ' + valueVal;
+            break;
+          }
+          case 'not_empty': {
+            if (!found.found || found.value === null || found.value === '') pass = false;
+            else if (Array.isArray(found.value)) pass = found.value.length > 0;
+            else if (typeof found.value === 'object') pass = Object.keys(found.value).length > 0;
+            else pass = true;
+            message = pass ? pathVal + ' is not empty' : pathVal + ' is empty or missing';
+            break;
+          }
           case 'length_equals': {
-            if (Array.isArray(found.value)) pass = found.value.length === Number(valueVal);
-            else pass = found.found && actualStr.length === Number(valueVal);
-            message = pass ? 'Length equals ' + valueVal : 'Length not equal to ' + valueVal;
+            const len = Array.isArray(found.value) ? found.value.length : actualStr.length;
+            pass = found.found && len === Number(valueVal);
+            message = pass ? 'Length equals ' + valueVal : 'Length (' + len + ') != ' + valueVal;
             break;
           }
           case 'length_greater': {
             const len = Array.isArray(found.value) ? found.value.length : actualStr.length;
             pass = found.found && len > Number(valueVal);
-            message = pass ? 'Length greater than ' + valueVal : 'Length not greater than ' + valueVal;
+            message = pass ? 'Length (' + len + ') > ' + valueVal : 'Length (' + len + ') not > ' + valueVal;
             break;
           }
           case 'length_less': {
             const len = Array.isArray(found.value) ? found.value.length : actualStr.length;
             pass = found.found && len < Number(valueVal);
-            message = pass ? 'Length less than ' + valueVal : 'Length not less than ' + valueVal;
+            message = pass ? 'Length (' + len + ') < ' + valueVal : 'Length (' + len + ') not < ' + valueVal;
             break;
           }
           case 'greater': {
-            const n = numericCompare(found.value, Number(valueVal));
+            const n = numericCompare(found.value);
             pass = found.found && n !== null && n > Number(valueVal);
-            message = pass ? 'Value greater than ' + valueVal : 'Value not greater than ' + valueVal;
+            message = pass ? pathVal + ' (' + n + ') > ' + valueVal : pathVal + ' not > ' + valueVal;
             break;
           }
           case 'less': {
-            const n = numericCompare(found.value, Number(valueVal));
+            const n = numericCompare(found.value);
             pass = found.found && n !== null && n < Number(valueVal);
-            message = pass ? 'Value less than ' + valueVal : 'Value not less than ' + valueVal;
+            message = pass ? pathVal + ' (' + n + ') < ' + valueVal : pathVal + ' not < ' + valueVal;
             break;
           }
           default:
@@ -207,11 +259,11 @@ export function evaluateAsserts(
         switch (rule.action) {
           case 'contains':
             pass = res.body.includes(valueVal);
-            message = pass ? 'Body contains text' : 'Body does not contain text';
+            message = pass ? 'Body contains "' + valueVal + '"' : 'Body does not contain "' + valueVal + '"';
             break;
           case 'not_contains':
             pass = !res.body.includes(valueVal);
-            message = pass ? 'Body does not contain text' : 'Body contains text';
+            message = pass ? 'Body does not contain "' + valueVal + '"' : 'Body contains "' + valueVal + '"';
             break;
           case 'equals':
             pass = res.body.trim() === valueVal;
@@ -225,6 +277,12 @@ export function evaluateAsserts(
             pass = res.body.trimEnd().endsWith(valueVal);
             message = pass ? 'Body ends with text' : 'Body does not end with text';
             break;
+          case 'matches_regex': {
+            const r = testRegex(res.body, valueVal);
+            pass = r.ok;
+            message = r.error || (pass ? 'Body matches /' + valueVal + '/' : 'Body does not match /' + valueVal + '/');
+            break;
+          }
           default:
             message = 'Unknown action ' + rule.action;
         }
@@ -246,7 +304,7 @@ export function evaluateAsserts(
             break;
           case 'less_equals':
             pass = res.timeMs <= expected;
-            message = pass ? 'Time within ' + expected + 'ms' : 'Time exceeds ' + expected + 'ms';
+            message = pass ? 'Time ' + Math.round(res.timeMs) + 'ms <= ' + expected + 'ms' : 'Time exceeds ' + expected + 'ms';
             break;
           default:
             pass = res.timeMs < expected;
@@ -262,8 +320,9 @@ export function evaluateAsserts(
         }
         const found = getJsonPath(parsed.value, pathVal);
         if (found.found && rule.varName) {
-          sets.push({ name: rule.varName, value: String(found.value) });
-          outcomes.push({ pass: true, name: 'Set Env Var', message: 'Set {{' + rule.varName + '}} = ' + String(found.value).slice(0, 50) });
+          const strVal = typeof found.value === 'object' && found.value !== null ? JSON.stringify(found.value) : String(found.value);
+          sets.push({ name: rule.varName, value: strVal });
+          outcomes.push({ pass: true, name: 'Set Env Var', message: 'Set {{' + rule.varName + '}} = ' + strVal.slice(0, 60) });
         } else if (!rule.varName) {
           outcomes.push({ pass: false, name: 'Set Env Var', message: 'Variable name is empty' });
         } else {

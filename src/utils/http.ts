@@ -1,10 +1,17 @@
 import * as http from 'http';
 import * as https from 'https';
 import * as zlib from 'zlib';
+import * as crypto from 'crypto';
+import * as fs from 'fs';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
-import { AuthConfig, HttpClientConfig, HttpHeader, HttpResponse, KangposRequest, MultipartFile } from '../types';
-import { guessMime, normalizeUrl } from './utils';
+import { AuthConfig, HttpClientConfig, HttpHeader, HttpResponse, KangposRequest } from '../types';
+import { applyPathParams, guessMime, normalizeUrl, parseSetCookieHeader } from './utils';
+
+export interface SendOptions {
+  signal?: AbortSignal;
+  cookieHeader?: string;
+}
 
 function createProxyAgents(proxy: string): { httpAgent?: http.Agent; httpsAgent?: https.Agent } {
   try {
@@ -15,6 +22,24 @@ function createProxyAgents(proxy: string): { httpAgent?: http.Agent; httpsAgent?
   } catch {
     return {};
   }
+}
+
+function findHeaderKey(headers: Record<string, string>, name: string): string | undefined {
+  const lower = name.toLowerCase();
+  return Object.keys(headers).find(k => k.toLowerCase() === lower);
+}
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  return findHeaderKey(headers, name) !== undefined;
+}
+
+function setHeaderIfMissing(headers: Record<string, string>, name: string, value: string): void {
+  if (!hasHeader(headers, name)) headers[name] = value;
+}
+
+function deleteHeader(headers: Record<string, string>, name: string): void {
+  const key = findHeaderKey(headers, name);
+  if (key) delete headers[key];
 }
 
 async function decodeBody(buffer: Buffer, encoding: string): Promise<Buffer> {
@@ -30,32 +55,40 @@ async function decodeBody(buffer: Buffer, encoding: string): Promise<Buffer> {
   }
 }
 
-function bufferFromRequest(req: KangposRequest, headers: Record<string, string>): { body?: Buffer; error?: string } {
+function bufferFromRequest(req: KangposRequest, headers: Record<string, string>): { body?: Buffer; preview?: string; error?: string } {
   const body = req.body;
   if (!body || body.type === 'none') return {};
   switch (body.type) {
     case 'json': {
-      if (!headers['Content-Type']) headers['Content-Type'] = 'application/json';
-      return { body: Buffer.from(body.raw || '', 'utf8') };
+      setHeaderIfMissing(headers, 'Content-Type', 'application/json');
+      const raw = body.raw || '';
+      return { body: Buffer.from(raw, 'utf8'), preview: raw };
     }
     case 'xml': {
-      if (!headers['Content-Type']) headers['Content-Type'] = 'application/xml';
-      return { body: Buffer.from(body.raw || '', 'utf8') };
+      setHeaderIfMissing(headers, 'Content-Type', 'application/xml');
+      const raw = body.raw || '';
+      return { body: Buffer.from(raw, 'utf8'), preview: raw };
+    }
+    case 'html': {
+      setHeaderIfMissing(headers, 'Content-Type', 'text/html');
+      const raw = body.raw || '';
+      return { body: Buffer.from(raw, 'utf8'), preview: raw };
     }
     case 'raw': {
-      if (!headers['Content-Type']) headers['Content-Type'] = 'text/plain';
-      return { body: Buffer.from(body.raw || '', 'utf8') };
+      setHeaderIfMissing(headers, 'Content-Type', 'text/plain');
+      const raw = body.raw || '';
+      return { body: Buffer.from(raw, 'utf8'), preview: raw };
     }
     case 'form': {
-      if (!headers['Content-Type']) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      setHeaderIfMissing(headers, 'Content-Type', 'application/x-www-form-urlencoded');
       const encoded = (body.form || [])
         .filter(f => !f.disabled && f.name)
         .map(f => encodeURIComponent(f.name) + '=' + encodeURIComponent(f.value))
         .join('&');
-      return { body: Buffer.from(encoded, 'utf8') };
+      return { body: Buffer.from(encoded, 'utf8'), preview: encoded };
     }
     case 'graphql': {
-      if (!headers['Content-Type']) headers['Content-Type'] = 'application/json';
+      setHeaderIfMissing(headers, 'Content-Type', 'application/json');
       let variables: unknown = {};
       if (body.graphql.variables && body.graphql.variables.trim()) {
         try {
@@ -64,54 +97,74 @@ function bufferFromRequest(req: KangposRequest, headers: Record<string, string>)
           return { error: 'GraphQL variables is not valid JSON: ' + String(e) };
         }
       }
-      return { body: Buffer.from(JSON.stringify({ query: body.graphql.query, variables }), 'utf8') };
+      const payload = JSON.stringify({ query: body.graphql.query, variables });
+      return { body: Buffer.from(payload, 'utf8'), preview: payload };
     }
     case 'binary': {
-      if (!headers['Content-Type']) headers['Content-Type'] = 'application/octet-stream';
-      if (body.binaryData) return { body: Buffer.from(body.binaryData, 'base64') };
+      setHeaderIfMissing(headers, 'Content-Type', body.binaryName ? guessMime(body.binaryName) : 'application/octet-stream');
+      if (body.binaryPath && fs.existsSync(body.binaryPath)) {
+        try {
+          const buf = fs.readFileSync(body.binaryPath);
+          return { body: buf, preview: `<binary file: ${body.binaryName || body.binaryPath} (${buf.length} bytes)>` };
+        } catch (e) {
+          return { error: 'Failed to read binary file: ' + (e instanceof Error ? e.message : String(e)) };
+        }
+      }
+      if (body.binaryData) {
+        const buf = Buffer.from(body.binaryData, 'base64');
+        return { body: buf, preview: `<binary file: ${body.binaryName || 'file'} (${buf.length} bytes)>` };
+      }
       return { error: 'No file selected for binary body' };
     }
     case 'formdata': {
       const boundary = '----KangposBoundary' + Math.random().toString(36).slice(2);
+      deleteHeader(headers, 'Content-Type');
       headers['Content-Type'] = 'multipart/form-data; boundary=' + boundary;
       const chunks: Buffer[] = [];
+      const previewParts: string[] = [];
       const fields = body.formdata || [];
       for (const field of fields) {
-        if (!field.name) continue;
+        if (field.disabled || !field.name) continue;
         chunks.push(Buffer.from('--' + boundary + '\r\n', 'utf8'));
         if (field.type === 'file') {
           let data: Buffer | null = null;
-          let fileName = field.fileName || 'file';
-          if (field.base64) {
-            data = Buffer.from(field.base64, 'base64');
-          } else {
+          const fileName = field.fileName || 'file';
+          const diskPath = field.filePath || field.fileName || field.value;
+          if (diskPath && fs.existsSync(diskPath)) {
             try {
-              // eslint-disable-next-line @typescript-eslint/no-var-requires
-              const fs = require('fs') as typeof import('fs');
-              data = fs.readFileSync(field.fileName || field.value);
-              fileName = field.fileName || field.value;
+              data = fs.readFileSync(diskPath);
             } catch {
               data = null;
             }
           }
+          if (!data && field.base64) {
+            data = Buffer.from(field.base64, 'base64');
+          }
           if (!data) continue;
+          const ct = field.contentType || guessMime(fileName);
           chunks.push(
             Buffer.from(
               'Content-Disposition: form-data; name="' + field.name + '"; filename="' + fileName.replace(/"/g, '') + '"\r\n',
               'utf8'
             )
           );
-          chunks.push(Buffer.from('Content-Type: ' + guessMime(fileName) + '\r\n\r\n', 'utf8'));
+          chunks.push(Buffer.from('Content-Type: ' + ct + '\r\n\r\n', 'utf8'));
           chunks.push(data);
           chunks.push(Buffer.from('\r\n', 'utf8'));
+          previewParts.push(`${field.name}=@${fileName} (${data.length} bytes)`);
         } else {
-          chunks.push(Buffer.from('Content-Disposition: form-data; name="' + field.name + '"\r\n\r\n', 'utf8'));
+          chunks.push(Buffer.from('Content-Disposition: form-data; name="' + field.name + '"\r\n', 'utf8'));
+          if (field.contentType) {
+            chunks.push(Buffer.from('Content-Type: ' + field.contentType + '\r\n', 'utf8'));
+          }
+          chunks.push(Buffer.from('\r\n', 'utf8'));
           chunks.push(Buffer.from(field.value || '', 'utf8'));
           chunks.push(Buffer.from('\r\n', 'utf8'));
+          previewParts.push(`${field.name}=${field.value}`);
         }
       }
       chunks.push(Buffer.from('--' + boundary + '--\r\n', 'utf8'));
-      return { body: Buffer.concat(chunks) };
+      return { body: Buffer.concat(chunks), preview: previewParts.join('\n') };
     }
     default:
       return {};
@@ -119,8 +172,7 @@ function bufferFromRequest(req: KangposRequest, headers: Record<string, string>)
 }
 
 function applyAuth(
-  req: KangposRequest,
-  auth: AuthConfig,
+  auth: AuthConfig | undefined,
   headers: Record<string, string>,
   queryAppend: { name: string; value: string }[],
   token: string | null
@@ -128,27 +180,32 @@ function applyAuth(
   if (!auth) return;
   switch (auth.type) {
     case 'basic':
-      if (!headers['Authorization']) {
-        headers['Authorization'] = 'Basic ' + Buffer.from((auth.basic.username || '') + ':' + (auth.basic.password || '')).toString('base64');
-      }
+      setHeaderIfMissing(
+        headers,
+        'Authorization',
+        'Basic ' + Buffer.from((auth.basic.username || '') + ':' + (auth.basic.password || '')).toString('base64')
+      );
       break;
-    case 'bearer':
-      if (!headers['Authorization']) {
-        headers['Authorization'] = 'Bearer ' + (auth.bearer.token || '');
-      }
+    case 'bearer': {
+      const prefix = auth.bearer.prefix !== undefined ? auth.bearer.prefix.trim() : 'Bearer';
+      const val = prefix ? prefix + ' ' + (auth.bearer.token || '') : auth.bearer.token || '';
+      setHeaderIfMissing(headers, 'Authorization', val);
       break;
+    }
     case 'apikey':
-      if (auth.apikey.in === 'query') {
-        queryAppend.push({ name: auth.apikey.key, value: auth.apikey.value });
-      } else {
-        if (!headers[auth.apikey.key]) headers[auth.apikey.key] = auth.apikey.value;
+      if (auth.apikey.key) {
+        if (auth.apikey.in === 'query') {
+          queryAppend.push({ name: auth.apikey.key, value: auth.apikey.value });
+        } else {
+          setHeaderIfMissing(headers, auth.apikey.key, auth.apikey.value);
+        }
       }
       break;
     case 'oauth2':
       if (token) {
-        if (!headers['Authorization']) headers['Authorization'] = 'Bearer ' + token;
+        setHeaderIfMissing(headers, 'Authorization', 'Bearer ' + token);
       } else if (auth.oauth2.accessToken) {
-        if (!headers['Authorization']) headers['Authorization'] = 'Bearer ' + auth.oauth2.accessToken;
+        setHeaderIfMissing(headers, 'Authorization', 'Bearer ' + auth.oauth2.accessToken);
       }
       break;
     default:
@@ -156,7 +213,52 @@ function applyAuth(
   }
 }
 
-async function fetchOauthToken(auth: AuthConfig, config: HttpClientConfig): Promise<{ token: string; error?: string }> {
+function md5(s: string): string {
+  return crypto.createHash('md5').update(s).digest('hex');
+}
+
+function buildDigestAuthHeader(
+  challenge: string,
+  method: string,
+  uri: string,
+  username: string,
+  password: string
+): string | null {
+  if (!/^digest\s+/i.test(challenge)) return null;
+  const params: Record<string, string> = {};
+  const re = /([a-zA-Z0-9_-]+)=(?:"([^"]*)"|([^\s,]*))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(challenge)) !== null) {
+    params[m[1].toLowerCase()] = m[2] !== undefined ? m[2] : m[3];
+  }
+  const realm = params.realm || '';
+  const nonce = params.nonce || '';
+  if (!nonce) return null;
+  const qop = params.qop ? params.qop.split(',')[0].trim() : '';
+  const opaque = params.opaque || '';
+  const nc = '00000001';
+  const cnonce = crypto.randomBytes(8).toString('hex');
+  const ha1 = md5(`${username}:${realm}:${password}`);
+  const ha2 = md5(`${method}:${uri}`);
+  const response = qop
+    ? md5(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`)
+    : md5(`${ha1}:${nonce}:${ha2}`);
+  const parts = [
+    `username="${username}"`,
+    `realm="${realm}"`,
+    `nonce="${nonce}"`,
+    `uri="${uri}"`,
+    `response="${response}"`
+  ];
+  if (qop) parts.push(`qop=${qop}`, `nc=${nc}`, `cnonce="${cnonce}"`);
+  if (opaque) parts.push(`opaque="${opaque}"`);
+  return 'Digest ' + parts.join(', ');
+}
+
+export async function fetchOauthToken(
+  auth: AuthConfig,
+  config: HttpClientConfig
+): Promise<{ token: string; refreshToken?: string; raw?: Record<string, unknown>; error?: string }> {
   const oauth = auth.oauth2;
   if (!oauth.tokenUrl) return { token: '', error: 'OAuth2: token URL is empty' };
   const form = new URLSearchParams();
@@ -172,43 +274,68 @@ async function fetchOauthToken(auth: AuthConfig, config: HttpClientConfig): Prom
     form.set('username', oauth.username);
     form.set('password', oauth.password);
     if (oauth.scope) form.set('scope', oauth.scope);
+  } else if (oauth.grantType === 'refresh_token') {
+    form.set('grant_type', 'refresh_token');
+    form.set('refresh_token', oauth.refreshToken);
+    if (oauth.clientId) form.set('client_id', oauth.clientId);
+    if (oauth.clientSecret) form.set('client_secret', oauth.clientSecret);
+    if (oauth.scope) form.set('scope', oauth.scope);
   } else {
-    return { token: '', error: 'OAuth2: authorization_code flow not supported at send time. Obtain access_token manually and fill it in.' };
+    return {
+      token: '',
+      error: 'OAuth2: authorization_code flow requires exchanging code manually or pasting access_token.'
+    };
   }
   return new Promise(resolve => {
     try {
-      const url = new URL(oauth.tokenUrl);
+      const url = new URL(normalizeUrl(oauth.tokenUrl));
       const isHttps = url.protocol === 'https:';
       const lib = isHttps ? https : http;
+      const bodyStr = form.toString();
       const options: https.RequestOptions = {
         method: 'POST',
         hostname: url.hostname,
-        port: url.port,
+        port: url.port || (isHttps ? 443 : 80),
         path: url.pathname + url.search,
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
-          'Content-Length': Buffer.byteLength(form.toString())
+          'Accept': 'application/json',
+          'Content-Length': Buffer.byteLength(bodyStr)
         },
         rejectUnauthorized: config.verifySsl
       };
-      const req = lib.request(options, (resp) => {
+      const req = lib.request(options, resp => {
         const chunks: Buffer[] = [];
         resp.on('data', (c: Buffer) => chunks.push(c));
         resp.on('end', () => {
           try {
-            const json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if (json.access_token) resolve({ token: json.access_token });
-            else resolve({ token: '', error: 'OAuth2 token error: ' + (json.error_description || json.error || 'no access_token in response') });
+            const json = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+            if (typeof json.access_token === 'string' && json.access_token) {
+              resolve({
+                token: json.access_token,
+                refreshToken: typeof json.refresh_token === 'string' ? json.refresh_token : undefined,
+                raw: json
+              });
+            } else {
+              resolve({
+                token: '',
+                error:
+                  'OAuth2 token error: ' +
+                  String(json.error_description || json.error || 'no access_token in response')
+              });
+            }
           } catch (e) {
             resolve({ token: '', error: 'OAuth2 token response is not JSON: ' + String(e) });
           }
         });
       });
       req.on('error', (e: Error) => resolve({ token: '', error: 'OAuth2 token request failed: ' + e.message }));
-      if (config.timeout > 0) req.setTimeout(config.timeout, () => {
-        req.destroy(new Error('OAuth2 token request timeout'));
-      });
-      req.write(form.toString());
+      if (config.timeout > 0) {
+        req.setTimeout(config.timeout, () => {
+          req.destroy(new Error('OAuth2 token request timeout'));
+        });
+      }
+      req.write(bodyStr);
       req.end();
     } catch (e) {
       resolve({ token: '', error: 'OAuth2 token URL invalid: ' + String(e) });
@@ -216,10 +343,31 @@ async function fetchOauthToken(auth: AuthConfig, config: HttpClientConfig): Prom
   });
 }
 
-export async function sendRequest(req: KangposRequest, config: HttpClientConfig): Promise<HttpResponse> {
+export async function sendRequest(
+  req: KangposRequest,
+  baseConfig: HttpClientConfig,
+  opts?: SendOptions
+): Promise<HttpResponse> {
+  const settings = req.settings || {};
+  const config: HttpClientConfig = {
+    ...baseConfig,
+    timeout: settings.timeout !== undefined ? settings.timeout : baseConfig.timeout,
+    followRedirects: settings.followRedirects !== undefined ? settings.followRedirects : baseConfig.followRedirects,
+    verifySsl: settings.verifySsl !== undefined ? settings.verifySsl : baseConfig.verifySsl
+  };
+
+  if (opts?.signal?.aborted) throw new Error('Request cancelled');
+
   const auth = req.auth;
   let token: string | null = null;
-  if (auth && auth.type === 'oauth2' && (auth.oauth2.grantType === 'client_credentials' || auth.oauth2.grantType === 'password') && !auth.oauth2.accessToken) {
+  if (
+    auth &&
+    auth.type === 'oauth2' &&
+    (auth.oauth2.grantType === 'client_credentials' ||
+      auth.oauth2.grantType === 'password' ||
+      auth.oauth2.grantType === 'refresh_token') &&
+    !auth.oauth2.accessToken
+  ) {
     const tokenResult = await fetchOauthToken(auth, config);
     if (tokenResult.error) throw new Error(tokenResult.error);
     token = tokenResult.token;
@@ -229,23 +377,28 @@ export async function sendRequest(req: KangposRequest, config: HttpClientConfig)
   for (const h of req.headers || []) {
     if (!h.disabled && h.name) headers[h.name] = h.value;
   }
+  if (opts?.cookieHeader && !hasHeader(headers, 'Cookie')) {
+    headers['Cookie'] = opts.cookieHeader;
+  }
+
   const queryAppend: { name: string; value: string }[] = [];
-  applyAuth(req, auth, headers, queryAppend, token);
+  applyAuth(auth, headers, queryAppend, token);
 
   const bodyResult = bufferFromRequest(req, headers);
   if (bodyResult.error) throw new Error(bodyResult.error);
   const body = bodyResult.body;
-  if (body && !headers['Content-Type'] && req.body.type !== 'formdata') {
+  if (body && !hasHeader(headers, 'Content-Type') && req.body.type !== 'formdata') {
     headers['Content-Type'] = 'application/octet-stream';
   }
-  headers['Accept'] = headers['Accept'] || '*/*';
-  headers['Accept-Encoding'] = headers['Accept-Encoding'] || 'gzip, deflate, br';
-  headers['User-Agent'] = headers['User-Agent'] || 'KangPOS(@kangpos)';
+  setHeaderIfMissing(headers, 'Accept', '*/*');
+  setHeaderIfMissing(headers, 'Accept-Encoding', 'gzip, deflate, br');
+  setHeaderIfMissing(headers, 'User-Agent', 'KangPOS(@kangpos)');
 
   let method = (req.method || 'GET').toUpperCase();
-  if (method === 'HEAD') delete headers['Content-Length'];
+  if (method === 'HEAD') deleteHeader(headers, 'Content-Length');
 
-  let urlStr = normalizeUrl(req.url || '');
+  let rawUrl = applyPathParams(req.url || '', req.pathParams);
+  let urlStr = normalizeUrl(rawUrl);
   if (!urlStr) throw new Error('URL is empty');
   const url = new URL(urlStr);
   for (const q of queryAppend) {
@@ -253,34 +406,42 @@ export async function sendRequest(req: KangposRequest, config: HttpClientConfig)
   }
   urlStr = url.toString();
 
-  if (body) headers['Content-Length'] = String(body.length);
+  if (body && method !== 'HEAD') headers['Content-Length'] = String(body.length);
 
   const agents = config.proxy ? createProxyAgents(config.proxy) : {};
-  const isHttps = url.protocol === 'https:';
   const maxRedirects = config.followRedirects ? Math.max(0, config.maxRedirects) : 0;
   let currentUrl = urlStr;
   let redirectCount = 0;
+  const redirects: string[] = [];
   const start = process.hrtime.bigint();
 
-  const doSend = (targetUrl: string, sendBody: Buffer | undefined): Promise<{ status: number; statusText: string; headers: HttpHeader[]; data: Buffer }> => {
+  const doSend = (
+    targetUrl: string,
+    sendBody: Buffer | undefined,
+    reqHeaders: Record<string, string>
+  ): Promise<{ status: number; statusText: string; headers: HttpHeader[]; data: Buffer; finalHeaders: HttpHeader[] }> => {
     return new Promise((resolve, reject) => {
+      if (opts?.signal?.aborted) {
+        reject(new Error('Request cancelled'));
+        return;
+      }
       let parsed: URL;
       try {
         parsed = new URL(targetUrl);
-      } catch (e) {
+      } catch {
         reject(new Error('Invalid URL: ' + targetUrl));
         return;
       }
       const lib = parsed.protocol === 'https:' ? https : http;
+      const mergedHeaders: Record<string, string> = { ...reqHeaders };
+      if (!hasHeader(mergedHeaders, 'Host')) mergedHeaders['Host'] = parsed.host;
+
       const options: https.RequestOptions = {
         method,
         hostname: parsed.hostname,
         port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
         path: parsed.pathname + parsed.search,
-        headers: {
-          ...headers,
-          Host: parsed.host
-        },
+        headers: mergedHeaders,
         rejectUnauthorized: config.verifySsl
       };
       if (parsed.protocol === 'https:' && agents.httpsAgent) {
@@ -288,10 +449,13 @@ export async function sendRequest(req: KangposRequest, config: HttpClientConfig)
       } else if (parsed.protocol === 'http:' && agents.httpAgent) {
         options.agent = agents.httpAgent;
       }
-      const clientReq = lib.request(options, (resp) => {
+
+      const finalHeaders: HttpHeader[] = Object.keys(mergedHeaders).map(k => ({ name: k, value: mergedHeaders[k] }));
+      const clientReq = lib.request(options, resp => {
         const chunks: Buffer[] = [];
         resp.on('data', (c: Buffer) => chunks.push(c));
         resp.on('end', () => {
+          cleanupAbort();
           const rawHeaders: HttpHeader[] = [];
           const respHeaders = resp.headers;
           for (const key of Object.keys(respHeaders)) {
@@ -307,13 +471,27 @@ export async function sendRequest(req: KangposRequest, config: HttpClientConfig)
             status: resp.statusCode || 0,
             statusText: resp.statusMessage || '',
             headers: rawHeaders,
-            data: Buffer.concat(chunks)
+            data: Buffer.concat(chunks),
+            finalHeaders
           });
         });
       });
-      clientReq.on('error', (e: Error) => reject(e));
+
+      const onAbort = (): void => {
+        clientReq.destroy(new Error('Request cancelled'));
+      };
+      const cleanupAbort = (): void => {
+        if (opts?.signal) opts.signal.removeEventListener('abort', onAbort);
+      };
+      if (opts?.signal) opts.signal.addEventListener('abort', onAbort, { once: true });
+
+      clientReq.on('error', (e: Error) => {
+        cleanupAbort();
+        reject(e);
+      });
       if (config.timeout > 0) {
         clientReq.setTimeout(config.timeout, () => {
+          cleanupAbort();
           clientReq.destroy(new Error('Request timeout (' + config.timeout + ' ms)'));
         });
       }
@@ -322,11 +500,39 @@ export async function sendRequest(req: KangposRequest, config: HttpClientConfig)
     });
   };
 
-  let lastResponse: { status: number; statusText: string; headers: HttpHeader[]; data: Buffer } | null = null;
+  let lastResponse: {
+    status: number;
+    statusText: string;
+    headers: HttpHeader[];
+    data: Buffer;
+    finalHeaders: HttpHeader[];
+  } | null = null;
   let currentBody: Buffer | undefined = body;
+  let digestRetried = false;
+
   while (true) {
-    const response = await doSend(currentUrl, currentBody);
+    const response = await doSend(currentUrl, currentBody, headers);
     lastResponse = response;
+
+    // Handle HTTP Digest Auth challenge
+    if (response.status === 401 && !digestRetried && auth?.type === 'digest' && auth.digest) {
+      const wwwAuth = response.headers.find(h => h.name.toLowerCase() === 'www-authenticate')?.value || '';
+      const parsedCur = new URL(currentUrl);
+      const digestHeader = buildDigestAuthHeader(
+        wwwAuth,
+        method,
+        parsedCur.pathname + parsedCur.search,
+        auth.digest.username || '',
+        auth.digest.password || ''
+      );
+      if (digestHeader) {
+        digestRetried = true;
+        deleteHeader(headers, 'Authorization');
+        headers['Authorization'] = digestHeader;
+        continue;
+      }
+    }
+
     const location = response.headers.find(h => h.name.toLowerCase() === 'location');
     const isRedirect = response.status >= 300 && response.status < 400 && location;
     if (isRedirect && redirectCount < maxRedirects) {
@@ -337,14 +543,18 @@ export async function sendRequest(req: KangposRequest, config: HttpClientConfig)
       } catch {
         break;
       }
+      redirects.push(`${response.status} -> ${nextUrl.toString()}`);
       const keepMethod = response.status === 307 || response.status === 308;
-      const switchToGet = response.status === 303 || (!keepMethod && (response.status === 301 || response.status === 302) && method === 'POST');
+      const switchToGet =
+        response.status === 303 ||
+        (!keepMethod && (response.status === 301 || response.status === 302) && method === 'POST');
       if (switchToGet) {
         method = 'GET';
-        delete headers['Content-Length'];
+        deleteHeader(headers, 'Content-Length');
         currentBody = undefined;
-      } else {
-        if (currentBody) headers['Content-Length'] = String(currentBody.length);
+      } else if (currentBody) {
+        deleteHeader(headers, 'Content-Length');
+        headers['Content-Length'] = String(currentBody.length);
       }
       currentUrl = nextUrl.toString();
       continue;
@@ -358,6 +568,18 @@ export async function sendRequest(req: KangposRequest, config: HttpClientConfig)
   const encoding = lastResponse.headers.find(h => h.name.toLowerCase() === 'content-encoding')?.value || '';
   const decoded = await decodeBody(lastResponse.data, encoding);
   const contentTypeHeader = lastResponse.headers.find(h => h.name.toLowerCase() === 'content-type')?.value || '';
+
+  let defaultDomain = '';
+  try {
+    defaultDomain = new URL(currentUrl).hostname;
+  } catch {
+    defaultDomain = '';
+  }
+  const cookies = lastResponse.headers
+    .filter(h => h.name.toLowerCase() === 'set-cookie')
+    .map(h => parseSetCookieHeader(h.value, defaultDomain))
+    .filter((c): c is NonNullable<typeof c> => c !== null);
+
   return {
     status: lastResponse.status,
     statusText: lastResponse.statusText,
@@ -366,6 +588,14 @@ export async function sendRequest(req: KangposRequest, config: HttpClientConfig)
     bodyBase64: decoded.toString('base64'),
     timeMs,
     size: decoded.length,
-    contentType: contentTypeHeader
+    contentType: contentTypeHeader,
+    cookies,
+    sentRequest: {
+      method,
+      url: currentUrl,
+      headers: lastResponse.finalHeaders,
+      body: bodyResult.preview || '',
+      redirects
+    }
   };
 }
